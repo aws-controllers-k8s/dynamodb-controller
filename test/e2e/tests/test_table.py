@@ -741,10 +741,12 @@ class TestTable:
         # Get CR latest revision
         cr = k8s.wait_resource_consumed_by_controller(ref)
 
-        # Set server side encryption
+        # Enable server side encryption without sseType. DynamoDB reports
+        # SSEType=KMS for an enabled table, and the controller must treat the
+        # unset sseType as equal to it instead of sending UpdateTable on
+        # every reconcile.
         cr["spec"]["sseSpecification"] = {
             "enabled": True,
-            "sseType": "KMS"
         }
 
         # Patch k8s resource
@@ -756,8 +758,46 @@ class TestTable:
             timeout_seconds=MODIFY_WAIT_AFTER_SECONDS*4,
             interval_seconds=3,
         )
+        table.wait_until(
+            table_name,
+            table.status_matches("ACTIVE"),
+            timeout_seconds=MODIFY_WAIT_AFTER_SECONDS*4,
+            interval_seconds=3,
+        )
+        assert k8s.wait_on_condition(ref, "ACK.ResourceSynced", "True", wait_periods=10)
+
+        # Force another reconcile with a spec change unrelated to SSE (a tag
+        # edit bumps metadata.generation). With the bug, this reconcile also
+        # sent an SSE-only UpdateTable because of the sseType nil-vs-KMS
+        # delta. The unit test Test_customPreCompare_SSESpecification is the
+        # regression guard for that delta; this step checks the steady state.
+        cr = k8s.wait_resource_consumed_by_controller(ref)
+        sse_tags = [
+            {
+                "key": "sse-check",
+                "value": "enabled-without-sse-type",
+            },
+        ]
+        cr["spec"]["tags"] = sse_tags
+        k8s.patch_custom_resource(ref, cr)
+        wait_for_resource_tags(
+            cr["status"]["ackResourceMetadata"]["arn"],
+            tags.to_dict(sse_tags, key_member_name="key", value_member_name="value"),
+        )
+        assert k8s.wait_on_condition(ref, "ACK.ResourceSynced", "True", wait_periods=10)
 
         time.sleep(MODIFY_WAIT_AFTER_SECONDS*2)
+
+        # The table must still be synced and ACTIVE, with SSE enabled and the
+        # spec left as the user wrote it (no sseType).
+        assert k8s.wait_on_condition(ref, "ACK.ResourceSynced", "True", wait_periods=1)
+        cr = k8s.get_resource(ref)
+        assert cr["spec"]["sseSpecification"] == {"enabled": True}
+        latest = table.get(table_name)
+        assert latest is not None
+        assert latest["TableStatus"] == "ACTIVE"
+        assert latest["SSEDescription"]["Status"] == "ENABLED"
+        assert latest["SSEDescription"]["SSEType"] == "KMS"
 
         cr = k8s.wait_resource_consumed_by_controller(ref)
         # Unset server side encryption
