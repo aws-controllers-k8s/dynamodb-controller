@@ -371,6 +371,78 @@ func Test_customPreCompare(t *testing.T) {
 	})
 }
 
+func Test_customPreCompare_SSESpecification(t *testing.T) {
+	newTable := func(sse *v1alpha1.SSESpecification) *resource {
+		return &resource{ko: &v1alpha1.Table{
+			Spec: v1alpha1.TableSpec{
+				TableName:        aws.String("test-table"),
+				BillingMode:      aws.String(string(v1alpha1.BillingMode_PAY_PER_REQUEST)),
+				SSESpecification: sse,
+			},
+		}}
+	}
+	tests := []struct {
+		name      string
+		desired   *v1alpha1.SSESpecification
+		latest    *v1alpha1.SSESpecification
+		wantDelta bool
+		wantPath  string
+	}{
+		{
+			name:    "unset desired SSEType matches KMS reported by AWS",
+			desired: &v1alpha1.SSESpecification{Enabled: aws.Bool(true)},
+			latest: &v1alpha1.SSESpecification{
+				Enabled: aws.Bool(true),
+				SSEType: aws.String("KMS"),
+			},
+			wantDelta: false,
+		},
+		{
+			name: "set desired SSEType against unset latest is a delta",
+			desired: &v1alpha1.SSESpecification{
+				Enabled: aws.Bool(true),
+				SSEType: aws.String("KMS"),
+			},
+			latest:    &v1alpha1.SSESpecification{Enabled: aws.Bool(true)},
+			wantDelta: true,
+			wantPath:  "Spec.SSESpecification.SSEType",
+		},
+		{
+			name: "identical SSE specification is not a delta",
+			desired: &v1alpha1.SSESpecification{
+				Enabled: aws.Bool(true),
+				SSEType: aws.String("KMS"),
+			},
+			latest: &v1alpha1.SSESpecification{
+				Enabled: aws.Bool(true),
+				SSEType: aws.String("KMS"),
+			},
+			wantDelta: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			delta := &compare.Delta{}
+			customPreCompare(delta, newTable(tt.desired), newTable(tt.latest))
+			if tt.wantDelta {
+				require.True(t, delta.DifferentAt(tt.wantPath))
+			} else {
+				require.False(t, delta.DifferentAt("Spec.SSESpecification"))
+			}
+		})
+	}
+
+	t.Run("newResourceDelta: unset desired SSEType produces no delta", func(t *testing.T) {
+		a := newTable(&v1alpha1.SSESpecification{Enabled: aws.Bool(true)})
+		b := newTable(&v1alpha1.SSESpecification{
+			Enabled: aws.Bool(true),
+			SSEType: aws.String("KMS"),
+		})
+		delta := newResourceDelta(a, b)
+		require.False(t, delta.DifferentAt("Spec.SSESpecification"))
+	})
+}
+
 func Test_newResourceDelta_customDeltaFunction_AttributeDefinitions(t *testing.T) {
 	type args struct {
 		a *resource
