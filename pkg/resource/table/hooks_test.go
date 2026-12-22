@@ -419,11 +419,38 @@ func Test_customPreCompare_SSESpecification(t *testing.T) {
 			},
 			wantDelta: false,
 		},
+		{
+			name:      "empty desired SSE specification against nil latest is not a delta",
+			desired:   &v1alpha1.SSESpecification{},
+			latest:    nil,
+			wantDelta: false,
+		},
+		{
+			name:      "desired SSEType only against nil latest is not a delta",
+			desired:   &v1alpha1.SSESpecification{SSEType: aws.String("KMS")},
+			latest:    nil,
+			wantDelta: false,
+		},
+		{
+			name:      "desired KMSMasterKeyID only against nil latest is not a delta",
+			desired:   &v1alpha1.SSESpecification{KMSMasterKeyID: aws.String("arn:aws:kms:us-west-2:111122223333:key/abc")},
+			latest:    nil,
+			wantDelta: false,
+		},
+		{
+			name:      "desired enabled against nil latest is a delta",
+			desired:   &v1alpha1.SSESpecification{Enabled: aws.Bool(true)},
+			latest:    nil,
+			wantDelta: true,
+			wantPath:  "Spec.SSESpecification",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			delta := &compare.Delta{}
-			customPreCompare(delta, newTable(tt.desired), newTable(tt.latest))
+			require.NotPanics(t, func() {
+				customPreCompare(delta, newTable(tt.desired), newTable(tt.latest))
+			})
 			if tt.wantDelta {
 				require.True(t, delta.DifferentAt(tt.wantPath))
 			} else {
@@ -439,6 +466,14 @@ func Test_customPreCompare_SSESpecification(t *testing.T) {
 			SSEType: aws.String("KMS"),
 		})
 		delta := newResourceDelta(a, b)
+		require.False(t, delta.DifferentAt("Spec.SSESpecification"))
+	})
+
+	t.Run("newResourceDelta: empty desired SSE specification against nil latest produces no delta", func(t *testing.T) {
+		var delta *compare.Delta
+		require.NotPanics(t, func() {
+			delta = newResourceDelta(newTable(&v1alpha1.SSESpecification{}), newTable(nil))
+		})
 		require.False(t, delta.DifferentAt("Spec.SSESpecification"))
 	})
 }
