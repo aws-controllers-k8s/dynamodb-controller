@@ -683,7 +683,7 @@ func customPreCompare(
 ) {
 	if ackcompare.HasNilDifference(a.ko.Spec.SSESpecification, b.ko.Spec.SSESpecification) {
 		if a.ko.Spec.SSESpecification != nil && b.ko.Spec.SSESpecification == nil {
-			if *a.ko.Spec.SSESpecification.Enabled {
+			if a.ko.Spec.SSESpecification.Enabled != nil && *a.ko.Spec.SSESpecification.Enabled {
 				delta.Add(
 					"Spec.SSESpecification",
 					a.ko.Spec.SSESpecification,

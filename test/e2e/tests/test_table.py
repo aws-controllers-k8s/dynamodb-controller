@@ -741,6 +741,29 @@ class TestTable:
         # Get CR latest revision
         cr = k8s.wait_resource_consumed_by_controller(ref)
 
+        empty_sse_tags = [
+            {
+                "key": "empty-sse-check",
+                "value": "owned-key",
+            },
+        ]
+        empty_sse_tags_dict = tags.to_dict(empty_sse_tags, key_member_name="key", value_member_name="value")
+        cr["spec"]["sseSpecification"] = {}
+        cr["spec"]["tags"] = empty_sse_tags
+        k8s.patch_custom_resource(ref, cr)
+        table_tags = wait_for_resource_tags(
+            cr["status"]["ackResourceMetadata"]["arn"],
+            empty_sse_tags_dict,
+        )
+        tags.assert_equal_without_ack_tags(
+            expected=empty_sse_tags_dict,
+            actual=table_tags,
+        )
+        assert k8s.wait_on_condition(ref, "ACK.ResourceSynced", "True", wait_periods=10)
+        assert "SSEDescription" not in table.get(table_name)
+
+        cr = k8s.wait_resource_consumed_by_controller(ref)
+
         # Enable server side encryption without sseType. DynamoDB reports
         # SSEType=KMS for an enabled table, and the controller must treat the
         # unset sseType as equal to it instead of sending UpdateTable on
