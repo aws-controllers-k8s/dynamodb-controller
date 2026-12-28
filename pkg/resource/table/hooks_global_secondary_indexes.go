@@ -15,6 +15,7 @@ package table
 
 import (
 	"context"
+	"fmt"
 
 	ackcompare "github.com/aws-controllers-k8s/runtime/pkg/compare"
 	ackerr "github.com/aws-controllers-k8s/runtime/pkg/errors"
@@ -121,25 +122,37 @@ func equalGlobalSecondaryIndexes(
 			return false
 		}
 	}
-	if ackcompare.HasNilDifference(a.Projection, b.Projection) {
+	if _, differ := gsiImmutableFieldsDiffer(a, b); differ {
 		return false
+	}
+	return true
+}
+
+// gsiImmutableFieldsDiffer reports the first field UpdateTable cannot change
+// on an existing index (Projection or KeySchema) that differs between a and b.
+func gsiImmutableFieldsDiffer(
+	a *v1alpha1.GlobalSecondaryIndex,
+	b *v1alpha1.GlobalSecondaryIndex,
+) (field string, differ bool) {
+	if ackcompare.HasNilDifference(a.Projection, b.Projection) {
+		return "projection", true
 	}
 	if a.Projection != nil && b.Projection != nil {
 		if !equalStrings(a.Projection.ProjectionType, b.Projection.ProjectionType) {
-			return false
+			return "projection", true
 		}
 		if !ackcompare.SliceStringPEqual(a.Projection.NonKeyAttributes, b.Projection.NonKeyAttributes) {
-			return false
+			return "projection", true
 		}
 	}
 	if len(a.KeySchema) != len(b.KeySchema) {
-		return false
+		return "keySchema", true
 	} else if len(a.KeySchema) > 0 {
 		if !equalKeySchemaArrays(a.KeySchema, b.KeySchema) {
-			return false
+			return "keySchema", true
 		}
 	}
-	return true
+	return "", false
 }
 
 // isPayPerRequestMode catches the exceptional case for GSI with PAY_PER_REQUEST billing mode
@@ -244,6 +257,26 @@ func (rm *resourceManager) updateGSIs(
 		return nil
 	}
 
+	// UpdateGlobalSecondaryIndexAction carries no Projection or KeySchema, so such a change never converges.
+	for _, updatedGSI := range updatedGSIs {
+		if updatedGSI == nil || updatedGSI.IndexName == nil {
+			continue
+		}
+		for _, latestGSI := range latest.ko.Spec.GlobalSecondaryIndexes {
+			if latestGSI == nil || latestGSI.IndexName == nil || *latestGSI.IndexName != *updatedGSI.IndexName {
+				continue
+			}
+			if field, differ := gsiImmutableFieldsDiffer(updatedGSI, latestGSI); differ {
+				return ackerr.NewTerminalError(fmt.Errorf(
+					"global secondary index %q: %s cannot be changed on an existing index; "+
+						"rename the index to replace it, or revert the change",
+					*updatedGSI.IndexName, field,
+				))
+			}
+			break
+		}
+	}
+
 	if !canUpdateTableGSIs(latest) {
 		return requeueWaitGSIReady
 	}
@@ -251,10 +284,8 @@ func (rm *resourceManager) updateGSIs(
 	throughputManagedExternally := isGSIProvisionedThroughputManagedByExternalAutoscaler(desired.ko)
 
 	// Build one update action per changed index, skipping actions that would
-	// carry nothing to change. That happens when the only differences are
-	// fields UpdateTable cannot modify (e.g. Projection) or provisioned
-	// throughput owned by an external autoscaler, and AWS rejects such an
-	// action with a ValidationException.
+	// carry nothing to change (e.g. provisioned throughput owned by an
+	// external autoscaler), which AWS rejects with a ValidationException.
 	var pending []*v1alpha1.GlobalSecondaryIndex
 	var actions []*svcsdktypes.UpdateGlobalSecondaryIndexAction
 	for _, updatedGSI := range updatedGSIs {

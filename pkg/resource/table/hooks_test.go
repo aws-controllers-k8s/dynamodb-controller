@@ -1729,3 +1729,165 @@ func Test_customUpdateTable_requeuesAfterBillingModeChange(t *testing.T) {
 	require.Equal(t, "PAY_PER_REQUEST", body.BillingMode)
 	require.Empty(t, body.ProvisionedThroughput)
 }
+
+func newGSIRecordingResourceManager(client *recordingHTTPClient) *resourceManager {
+	return &resourceManager{
+		metrics: ackmetrics.NewMetrics("dynamodb"),
+		sdkapi: svcsdk.NewFromConfig(aws.Config{
+			Region:           "us-west-2",
+			Credentials:      fakeCredentialsProvider{},
+			HTTPClient:       client,
+			RetryMaxAttempts: 1,
+		}),
+	}
+}
+
+func newGSIForImmutabilityTest(projectionType string) *v1alpha1.GlobalSecondaryIndex {
+	return &v1alpha1.GlobalSecondaryIndex{
+		IndexName: aws.String("gsi1"),
+		KeySchema: []*v1alpha1.KeySchemaElement{{
+			AttributeName: aws.String("PK"),
+			KeyType:       aws.String("HASH"),
+		}},
+		Projection: &v1alpha1.Projection{ProjectionType: aws.String(projectionType)},
+	}
+}
+
+func Test_updateGSIs_immutableChangeIsTerminal(t *testing.T) {
+	tests := []struct {
+		name         string
+		latest       func() *v1alpha1.GlobalSecondaryIndex
+		desired      func() *v1alpha1.GlobalSecondaryIndex
+		provisioned  bool
+		wantField    string
+		wantTerminal bool
+	}{
+		{
+			name:         "projection type change with an empty action",
+			latest:       func() *v1alpha1.GlobalSecondaryIndex { return newGSIForImmutabilityTest("KEYS_ONLY") },
+			desired:      func() *v1alpha1.GlobalSecondaryIndex { return newGSIForImmutabilityTest("ALL") },
+			wantField:    "projection",
+			wantTerminal: true,
+		},
+		{
+			name:   "non-key attributes change",
+			latest: func() *v1alpha1.GlobalSecondaryIndex { return newGSIForImmutabilityTest("KEYS_ONLY") },
+			desired: func() *v1alpha1.GlobalSecondaryIndex {
+				g := newGSIForImmutabilityTest("INCLUDE")
+				g.Projection.NonKeyAttributes = []*string{aws.String("a1")}
+				return g
+			},
+			wantField:    "projection",
+			wantTerminal: true,
+		},
+		{
+			name:   "key schema change",
+			latest: func() *v1alpha1.GlobalSecondaryIndex { return newGSIForImmutabilityTest("ALL") },
+			desired: func() *v1alpha1.GlobalSecondaryIndex {
+				g := newGSIForImmutabilityTest("ALL")
+				g.KeySchema[0].AttributeName = aws.String("GSI2PK")
+				return g
+			},
+			wantField:    "keySchema",
+			wantTerminal: true,
+		},
+		{
+			name: "projection change on a provisioned index that sends an action",
+			latest: func() *v1alpha1.GlobalSecondaryIndex {
+				g := newGSIForImmutabilityTest("KEYS_ONLY")
+				g.ProvisionedThroughput = &v1alpha1.ProvisionedThroughput{ReadCapacityUnits: aws.Int64(5), WriteCapacityUnits: aws.Int64(5)}
+				return g
+			},
+			desired: func() *v1alpha1.GlobalSecondaryIndex {
+				g := newGSIForImmutabilityTest("ALL")
+				g.ProvisionedThroughput = &v1alpha1.ProvisionedThroughput{ReadCapacityUnits: aws.Int64(5), WriteCapacityUnits: aws.Int64(5)}
+				return g
+			},
+			provisioned:  true,
+			wantField:    "projection",
+			wantTerminal: true,
+		},
+		{
+			name: "reordered non-key attributes with a throughput change is not terminal",
+			latest: func() *v1alpha1.GlobalSecondaryIndex {
+				g := newGSIForImmutabilityTest("INCLUDE")
+				g.Projection.NonKeyAttributes = []*string{aws.String("a1"), aws.String("a2")}
+				g.OnDemandThroughput = &v1alpha1.OnDemandThroughput{MaxReadRequestUnits: aws.Int64(100)}
+				return g
+			},
+			desired: func() *v1alpha1.GlobalSecondaryIndex {
+				g := newGSIForImmutabilityTest("INCLUDE")
+				g.Projection.NonKeyAttributes = []*string{aws.String("a2"), aws.String("a1")}
+				g.OnDemandThroughput = &v1alpha1.OnDemandThroughput{MaxReadRequestUnits: aws.Int64(200)}
+				return g
+			},
+			wantTerminal: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &recordingHTTPClient{}
+			rm := newGSIRecordingResourceManager(client)
+			desired, latest := newTestTable(), newTestTable()
+			if tt.provisioned {
+				desired.ko.Spec.BillingMode = aws.String("PROVISIONED")
+				latest.ko.Spec.BillingMode = aws.String("PROVISIONED")
+			}
+			latest.ko.Status.GlobalSecondaryIndexesDescriptions = []*v1alpha1.GlobalSecondaryIndexDescription{{
+				IndexName:   aws.String("gsi1"),
+				IndexStatus: aws.String("ACTIVE"),
+			}}
+			latest.ko.Spec.GlobalSecondaryIndexes = []*v1alpha1.GlobalSecondaryIndex{tt.latest()}
+			desired.ko.Spec.GlobalSecondaryIndexes = []*v1alpha1.GlobalSecondaryIndex{tt.desired()}
+
+			_, updated, _ := computeGlobalSecondaryIndexDelta(
+				latest.ko.Spec.GlobalSecondaryIndexes, desired.ko.Spec.GlobalSecondaryIndexes, false)
+			require.Len(t, updated, 1)
+
+			err := rm.updateGSIs(context.Background(), desired, latest, updated)
+			if !tt.wantTerminal {
+				require.NoError(t, err)
+				require.Len(t, client.calls, 1)
+				return
+			}
+			var termErr *ackerr.TerminalError
+			require.ErrorAs(t, err, &termErr)
+			require.Contains(t, err.Error(), "gsi1")
+			require.Contains(t, err.Error(), tt.wantField)
+			require.Empty(t, client.calls)
+		})
+	}
+}
+
+func Test_customUpdateTable_gsiProjectionChangeIsTerminal(t *testing.T) {
+	client := &recordingHTTPClient{}
+	rm := newGSIRecordingResourceManager(client)
+	desired, latest := newTestTable(), newTestTable()
+	latest.ko.Status.GlobalSecondaryIndexesDescriptions = []*v1alpha1.GlobalSecondaryIndexDescription{{
+		IndexName:   aws.String("gsi1"),
+		IndexStatus: aws.String("ACTIVE"),
+	}}
+	latest.ko.Spec.GlobalSecondaryIndexes = []*v1alpha1.GlobalSecondaryIndex{newGSIForImmutabilityTest("KEYS_ONLY")}
+	desired.ko.Spec.GlobalSecondaryIndexes = []*v1alpha1.GlobalSecondaryIndex{newGSIForImmutabilityTest("ALL")}
+
+	delta := compare.NewDelta()
+	delta.Add("Spec.GlobalSecondaryIndexes", desired.ko.Spec.GlobalSecondaryIndexes, latest.ko.Spec.GlobalSecondaryIndexes)
+
+	_, err := rm.customUpdateTable(context.Background(), desired, latest, delta)
+	require.Error(t, err)
+	require.NotEqual(t, requeueWaitWhileUpdating, err)
+	require.Empty(t, client.calls)
+
+	updatedRes, onErr := rm.onError(latest, err)
+	require.Equal(t, ackerr.Terminal, onErr)
+	var terminal *ackv1alpha1.Condition
+	for _, c := range updatedRes.Conditions() {
+		if c.Type == ackv1alpha1.ConditionTypeTerminal {
+			terminal = c
+		}
+	}
+	require.NotNil(t, terminal)
+	require.Equal(t, corev1.ConditionTrue, terminal.Status)
+	require.NotNil(t, terminal.Message)
+	require.Contains(t, *terminal.Message, "gsi1")
+}

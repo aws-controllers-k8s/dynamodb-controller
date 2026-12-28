@@ -1216,6 +1216,26 @@ class TestTable:
             interval_seconds=15,
         )
 
+        cr = k8s.wait_resource_consumed_by_controller(ref)
+        gsi["projection"] = {"projectionType": "KEYS_ONLY"}
+        cr["spec"]["globalSecondaryIndexes"] = [gsi]
+        k8s.patch_custom_resource(ref, cr)
+
+        assert k8s.wait_on_condition(
+            ref, condition.CONDITION_TYPE_TERMINAL, "True",
+            wait_periods=18, period_length=10,
+        )
+        terminal = k8s.get_resource_condition(
+            ref, condition.CONDITION_TYPE_TERMINAL)
+        assert "bill-per-user" in terminal["message"]
+
+        aws_table = table.get(table_name)
+        aws_gsi = next(
+            g for g in aws_table["GlobalSecondaryIndexes"]
+            if g["IndexName"] == "bill-per-user"
+        )
+        assert aws_gsi["Projection"]["ProjectionType"] == "ALL"
+
     def test_create_gsi_same_attributes(self, table_basic):
         (ref, res) = table_basic
 
